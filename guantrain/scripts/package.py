@@ -28,14 +28,13 @@ def template():
         for path in (ROOT / folder).rglob("*")
         if path.is_file() and path.suffix in (".hpp", ".cpp")
     }
-    for name in ("README.md", "third_party/robotsquiggles/LICENSE"):
-        files[f"share/guantrain/{name}"] = (ROOT / name).read_bytes()
+    files["share/guantrain/README.md"] = (ROOT / "README.md").read_bytes()
     keys = {"name": NAME, "version": version(), "target": "v5", "supported_kernels": KERNELS}
     manifest = {
         **keys,
         "system_files": sorted(files),
         "user_files": [],
-        "metadata": {"description": "Native PROS V5 differential drive, localization and trajectory control"},
+        "metadata": {"description": "PROS V5 differential drive and LTV-LQR control for LemLib 0.5.6"},
     }
     files["template.pros"] = (json.dumps(manifest, indent=2) + "\n").encode()
     output = BytesIO()

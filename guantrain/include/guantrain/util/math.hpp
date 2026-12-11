@@ -19,7 +19,7 @@ constexpr double metersToInches(double meters) { return meters / metersPerInch; 
 // Preserve remainder's signed +/-pi boundary convention in every controller.
 inline double wrapAngle(double radians) { return std::remainder(radians, 2 * pi); }
 
-// sin(x)/x with its analytic limit, used by RAMSETE and the EKF twist model.
+// sin(x)/x with its analytic limit.
 inline double sinc(double radians) {
     if (std::abs(radians) < 1e-4) {
         const double squared = radians * radians;

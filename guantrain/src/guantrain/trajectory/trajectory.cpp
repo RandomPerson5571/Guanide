@@ -20,6 +20,14 @@ bool Trajectory::valid() const {
     if (!validConstraints(constraints) || !guantrain::detail::validTrajectory(view(),
         {constraints.trackWidth * 0.0254, constraints.maxWheelVelocity * 0.0254})) return false;
     if (!plannerSamples.empty() && plannerSamples.size() != samples.size()) return false;
+    double previousEventTime = 0;
+    for (const auto& event : events) {
+        if (event.name.empty() || !std::isfinite(event.timeSeconds) ||
+            event.timeSeconds < previousEventTime || event.timeSeconds > samples.back().time_s ||
+            !std::isfinite(event.waypoint.xIn) || !std::isfinite(event.waypoint.yIn) ||
+            !std::isfinite(event.arrivalRadiusIn) || event.arrivalRadiusIn < 0) return false;
+        previousEventTime = event.timeSeconds;
+    }
     constexpr double eps = 1e-7;
     for (std::size_t i = 0; i < samples.size(); ++i) {
         const auto& s = samples[i];

@@ -9,6 +9,7 @@
 namespace guantrain::detail {
 using namespace guantrain::motion;
 namespace {
+constexpr double speedStep = 0.01; // m/s, WPILib scheduling interval
 LqrSample invalidSample() {
     LqrSample sample{};
     sample.pose.x = std::numeric_limits<double>::quiet_NaN();
@@ -24,6 +25,9 @@ bool validTrajectory(LqrTrajectory trajectory, const DriveLimits &limits) {
     for (std::size_t i = 0; i < trajectory.size; ++i) {
         const auto &sample = trajectory.samples[i];
         if (!std::isfinite(sample.time_s) || !isFinite(sample.pose) || !isFinite(sample.velocity))
+            return false;
+        if (sample.wheelAcceleration &&
+            (!std::isfinite(sample.wheelAcceleration->left) || !std::isfinite(sample.wheelAcceleration->right)))
             return false;
         if (i > 0 && sample.time_s <= trajectory.samples[i - 1].time_s)
             return false;
@@ -57,6 +61,15 @@ LqrSample sampleTrajectory(LqrTrajectory trajectory, double time_s) {
                    a.pose.theta + fraction * (b.pose.theta - a.pose.theta)};
     result.velocity = {a.velocity.v + fraction * (b.velocity.v - a.velocity.v),
                        a.velocity.omega + fraction * (b.velocity.omega - a.velocity.omega)};
+    if (a.wheelAcceleration && b.wheelAcceleration) {
+        const auto& start = *a.wheelAcceleration;
+        const auto& end = *b.wheelAcceleration;
+        result.wheelAcceleration = WheelAccelerationInches{
+            start.left + fraction * (end.left - start.left),
+            start.right + fraction * (end.right - start.right)};
+    } else {
+        result.wheelAcceleration.reset();
+    }
     return result;
 }
 
@@ -135,37 +148,32 @@ LtvUnicycleController::LtvUnicycleController(double dt, LtvConfig config, double
     config.stateTolerance[2] *= 3.141592653589793 / 180;
     config.inputTolerance[0] *= 0.0254;
     config.inputTolerance[1] *= 3.141592653589793 / 180;
-    const auto count = static_cast<std::size_t>(std::ceil(maxSpeed / .01));
-    step_ = maxSpeed / count;
-    gains_.reserve(count + 1);
-    for (std::size_t i = 0; i <= count; ++i) {
-        const auto k = solveGain(std::max(1e-4, i * step_), dt, config);
-        for (const auto &row : k)
-            for (double value : row)
-                if (!std::isfinite(value)) {
-                    gains_.clear();
-                    return;
-                }
-        gains_.push_back(k);
+    minimumSpeed_ = -maxSpeed;
+    gains_.reserve(static_cast<std::size_t>(std::ceil(2 * maxSpeed / speedStep)) + 1);
+    for (double speed = minimumSpeed_; speed < maxSpeed; speed += speedStep) {
+        const double modelSpeed = std::abs(speed) < 1e-4 ? 1e-4 : speed;
+        const auto k = solveGain(modelSpeed, dt, config);
+        if (!std::isfinite(k[0][0]) || !std::isfinite(k[1][1]) || !std::isfinite(k[1][2])) {
+            gains_.clear();
+            return;
+        }
+        forwardGain_ = k[0][0];
+        gains_.push_back({k[1][1], k[1][2]});
     }
 }
 
 LqrGain LtvUnicycleController::gain(double velocity) const {
     if (!valid() || !std::isfinite(velocity))
         return {{{NAN, 0, 0}, {0, 0, 0}}};
-    const double speed = std::abs(velocity) < 1e-4 ? 0 : std::abs(velocity);
-    const double index = std::min(speed / step_, static_cast<double>(gains_.size() - 1));
+    const double index = std::clamp((velocity - minimumSpeed_) / speedStep, 0.0,
+                                    static_cast<double>(gains_.size() - 1));
     const auto low = static_cast<std::size_t>(index);
     const auto high = std::min(low + 1, gains_.size() - 1);
-    auto k = gains_[low];
-    for (int i = 0; i < 2; ++i)
-        for (int j = 0; j < 3; ++j)
-            k[i][j] += (index - low) * (gains_[high][i][j] - k[i][j]);
-    // Reflect the lateral coordinate for reverse driving. Below the DARE floor
-    // WPILib uses +1e-4 m/s to keep the model controllable.
-    if (velocity <= -1e-4)
-        k[1][1] = -k[1][1];
-    return k;
+    const double fraction = index - low;
+    const auto& a = gains_[low];
+    const auto& b = gains_[high];
+    return {{{forwardGain_, 0, 0},
+             {0, a[0] + fraction * (b[0] - a[0]), a[1] + fraction * (b[1] - a[1])}}};
 }
 
 Velocity LtvUnicycleController::calculate(const Pose &measured, const LqrSample &trajectoryReference) const {

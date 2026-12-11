@@ -1,188 +1,194 @@
 #pragma once
 
-#include "guantrain/chassis/controllers/ltvLqr.hpp"
-#include "guantrain/chassis/controllers/pointProfile.hpp"
-#include "guantrain/chassis/controllers/ramsete.hpp"
+#include <optional>
+
+// Robot-facing drivetrain facade: coordinates motion ownership, localization and path following.
+
 #include "guantrain/chassis/drivetrain/motorDrive.hpp"
-#include "guantrain/chassis/localization/publicUnits.hpp"
 #include "guantrain/chassis/trajectory.hpp"
+#include "guantrain/chassis/controllers/pointProfile.hpp"
+#include "guantrain/chassis/controllers/turnMove.hpp"
+#include "guantrain/chassis/controllers/ltvLqr.hpp"
+#include "guantrain/chassis/adapters/lemlibCoordinates.hpp"
+#include "lemlib/chassis/chassis.hpp"
+#include "guantrain/chassis/localization/publicUnits.hpp"
 #include "pros/distance.hpp"
 #include "pros/rtos.hpp"
-
 #include <atomic>
 #include <deque>
 #include <functional>
 #include <memory>
-#include <optional>
 
 namespace guantrain {
 
-// Robot-facing pose: inches, clockwise degrees from +Y.
-struct Pose { double x = 0, y = 0, theta = 0; };
-struct PathPoint { double x = 0, y = 0; }; // inches
-
-struct DriveCurve {
-    double deadband = 0; // joystick units (0 until 127)
-    double exponent = 1; // 1 gives linear response outside the deadband
+// Motor and distance sensor settings use SI internally.
+struct GuanTrainConfigSI {
+    motion::MotorDriveConfigSI motors;
+    state::DistanceResetConfig distanceReset;
+    state::DistanceMeasurementConfig distanceDisplay;
+    motion::PointMoveConfig pointMove;
+    // Optional nonblocking publisher; called from the motion owner task.
+    void (*publishTelemetry)(const char*, double, std::uint32_t) = nullptr;
+    motion::TurnMoveConfig turnMove;
 };
 
+// Preferred public configuration in inches, degrees and seconds.
 struct GuanTrainConfig {
     motion::MotorDriveConfig motors;
-    std::optional<state::ProsOdometryConfigInchesDegrees> odometry;
-    state::EkfConfigInchesDegrees ekf;
     state::DistanceResetConfigInches distanceReset;
-    state::DistanceFusionConfigInchesDegrees distanceFusion;
-    std::uint32_t localizationPeriodMs = 10;
-    std::uint32_t maxPoseAgeMs = 100;
+    state::DistanceMeasurementConfigInches distanceDisplay;
     motion::PointMoveConfig pointMove;
-    DriveCurve throttleCurve, steerCurve;
-    double turnGain = 3;             // rad/s per rad of heading error
-    double turnDamping = 0.08;       // rad/s per rad/s of measured yaw
-    double turnToleranceDeg = 2;
-    std::uint32_t turnSettleMs = 60;
-    // Fast, task-safe callback. It may run under a chassis lock and must not
-    // call back into the chassis.
-    void (*publishTelemetry)(const char*, double, std::uint32_t) noexcept = nullptr;
+    // Optional nonblocking publisher; called from the motion owner task.
+    void (*publishTelemetry)(const char*, double, std::uint32_t) = nullptr;
+    motion::TurnMoveConfig turnMove;
+    GuanTrainConfigSI toSI() const {
+        return {motors.toSI(), distanceReset.toSI(), distanceDisplay.toSI(), pointMove,
+                publishTelemetry, turnMove};
+    }
 };
 
-struct MoveToPointParams {
-    bool forwards = true;
-    double maxSpeed = 127;
-    double minSpeed = 0;
-    double earlyExitRange = 0; // inches, active when minSpeed > 0
-};
-
-struct MoveToPoseParams {
-    bool forwards = true;
-    double maxSpeed = 127;
-    double lead = 0.6; // fraction of range to project behind the goal
-};
-
-enum class TurnDirection { Shortest, Clockwise, Counterclockwise };
-enum class DriveSide { Left, Right };
-
-struct TurnParams {
-    double maxSpeed = 127;
-    TurnDirection direction = TurnDirection::Shortest;
-};
-
-struct TurnToPointParams {
-    bool forwards = true;
-    double maxSpeed = 127;
-    TurnDirection direction = TurnDirection::Shortest;
-};
-
+// Public follow tuning uses inches/degrees for pose tolerances, seconds for
+// timing and a dimensionless speed scale. No option transfers motor ownership
+// outside this chassis; cancellation is checked by its follower.
 struct TrajectoryFollowOptions {
+    // Wall-clock cadence/timeout; speedScale stretches the reference timeline.
     double periodSeconds = 0.01;
     double timeoutSeconds = 15;
     double speedScale = 1;
-    double positionToleranceIn = 0.03 / math::metersPerInch;
-    double headingToleranceDeg = math::radiansToDegrees(0.05);
+    double positionToleranceIn = 0.03 / 0.0254;
+    double headingToleranceDeg = 0.05 * 180 / 3.141592653589793;
     motion::CancelRequested cancel;
-    bool runInDriverControl = false;
-    double endpointCorrectionSeconds = 0;
+    bool runInDriverControl = false; // Use enabled driver mode for this run.
+    double endpointCorrectionSeconds = 0; // Optional low-speed correction after the reference ends.
+    double earlyExitRange = 0; // Measured radius in inches around the endpoint, ignoring heading. Zero disables it.
+    double settleSeconds = 0; // Continuous time inside both endpoint tolerances after the reference ends.
+    std::function<bool()> exitWhen; // Optional nonblocking predicate for a successful early exit.
+    motion::WheelOutputMode wheelOutput = motion::WheelOutputMode::Configured;
+    motion::WheelFeedback wheelFeedback;
+    bool usePlannedWheelAcceleration = false;
+    std::uint32_t wheelTelemetryPeriodMs = 100; // Zero disables per-wheel telemetry.
+    // Return true after acting. False retries while this follow owns the chassis.
+    // Called under the output lock: mechanism commands must be nonblocking and
+    // must not call back into GuanTrain.
+    std::function<bool(const motion::TrajectoryEvent&)> onEvent;
 };
 
+// One drivetrain interface. Composition keeps the underlying LemLib chassis
+// private, so motions cannot bypass arbitration. Hardware must outlive this object.
 class GuanTrain {
-public:
-    enum class Owner { Idle, Driver, Motion, LtvLqr, Ramsete, WheelVelocity };
-
-    // Motors and any configured sensors must outlive this object.
-    GuanTrain(pros::MotorGroup& left, pros::MotorGroup& right, GuanTrainConfig config = {});
+  public:
+    // Diagnostic owner of drivetrain output; it is not a command to change mode.
+    enum class Owner { Idle, Driver, LemLib, LtvLqr, WheelVelocity = 5 };
+    /// @param drivetrain Motor groups, gearing and wheel geometry used by LemLib.
+    /// @param lateral LemLib gains and exit conditions for linear motion.
+    /// @param angular LemLib gains and exit conditions for turns.
+    /// @param sensors Tracking wheels and IMU used by LemLib odometry.
+    /// @param config Drive and localization settings in SI units.
+    /// @param throttleCurve Joystick response curve for throttle input. Keep the curve alive for the chassis lifetime.
+    /// @param steerCurve Joystick response curve for steering input. Keep the curve alive for the chassis lifetime.
+    GuanTrain(lemlib::Drivetrain drivetrain, lemlib::ControllerSettings lateral,
+              lemlib::ControllerSettings angular, lemlib::OdomSensors sensors,
+              GuanTrainConfigSI config,
+              lemlib::DriveCurve* throttleCurve = &lemlib::defaultDriveCurve,
+              lemlib::DriveCurve* steerCurve = &lemlib::defaultDriveCurve);
+    /// @param drivetrain Motor groups, gearing and wheel geometry used by LemLib.
+    /// @param lateral LemLib gains and exit conditions for linear motion.
+    /// @param angular LemLib gains and exit conditions for turns.
+    /// @param sensors Tracking wheels and IMU used by LemLib odometry.
+    /// @param config Drive and localization settings in inches and degrees.
+    /// @param throttleCurve Joystick response curve for throttle input. Keep the curve alive for the chassis lifetime.
+    /// @param steerCurve Joystick response curve for steering input. Keep the curve alive for the chassis lifetime.
+    GuanTrain(lemlib::Drivetrain drivetrain, lemlib::ControllerSettings lateral,
+              lemlib::ControllerSettings angular, lemlib::OdomSensors sensors,
+              GuanTrainConfig config,
+              lemlib::DriveCurve* throttleCurve = &lemlib::defaultDriveCurve,
+              lemlib::DriveCurve* steerCurve = &lemlib::defaultDriveCurve)
+        : GuanTrain(drivetrain, lateral, angular, sensors, config.toSI(), throttleCurve, steerCurve) {}
     ~GuanTrain();
     GuanTrain(const GuanTrain&) = delete;
     GuanTrain& operator=(const GuanTrain&) = delete;
 
-    // A driver-only setup can omit this call. A sensor-equipped setup calls it
-    // before autonomous. A failed baseline can recover on a later worker tick.
-    bool calibrate(bool calibrateImu = true);
-    bool localizationReady();
-    std::optional<Pose> getPose();
-    std::optional<state::EstimateInchesDegrees> estimate();
-    std::optional<state::Estimate> estimateSI();
-    bool setPose(Pose pose);
-    bool setPose(double x, double y, double theta) { return setPose({x, y, theta}); }
-    bool resetLocalPosition();
-    std::vector<state::Innovation> takeInnovations();
-    std::uint32_t innovationDrops();
-
-    bool setWalls(const std::vector<state::WallInches>& walls);
+    // Localization and explicit position resets.
+    // Call during initialization before submitting motion. Starts the chassis
+    // workers and calibrates the IMU unless calibrateImu is false.
+    /// @param calibrateImu True to calibrate the IMU during startup.
+    void calibrate(bool calibrateImu = true);
+    // True after LemLib's odometry calibration has completed.
+    bool localizationReady() const {
+        return localizationReady_.load();
+    }
+    struct OdometrySnapshot {
+        motion::Pose pose; // Meters and radians counterclockwise from +x.
+        double forwardMps, lateralMps, yawRadps;
+        std::uint32_t timestampMs;
+    };
+    OdometrySnapshot odometrySnapshot();
+    struct DistanceDisplayReading {
+        unsigned port;
+        double rangeMeters;
+        std::optional<state::wall_reset::CoordinateEstimate> position;
+    };
+    std::vector<DistanceDisplayReading> distanceReadings(motion::Pose pose, bool poseReady);
+    // Public position is inches. Heading is clockwise from +y by default;
+    // radians changes its unit and standardPos requests CCW from +x.
+    /// @param radians True for radians. False for degrees. Applies only to the heading.
+    /// @param standardPos True for counterclockwise heading from +x. False for clockwise heading from +y.
+    lemlib::Pose getPose(bool radians = false, bool standardPos = false);
+    // Explicitly seeds localization and LemLib using inches and the default
+    // LemLib heading convention (degrees unless radians is true).
+    /// @param x Field x coordinate in inches.
+    /// @param y Field y coordinate in inches.
+    /// @param theta Heading clockwise from field +y, in the unit selected by radians.
+    /// @param radians True for radians. False for degrees. Applies only to the heading.
+    bool setPose(float x, float y, float theta, bool radians = false);
+    /// @param pose Field position in inches and heading clockwise from +y, in the unit selected by radians.
+    /// @param radians True for radians. False for degrees. Applies only to the heading.
+    bool setPose(lemlib::Pose pose, bool radians = false);
+    // Resets x/y to zero while preserving the current heading.
+    void resetLocalPosition();
+    // World wall coordinates are inches. Mounts use body-forward/left inches and CCW degrees.
+    /// @param walls Field wall segment endpoints in inches.
+    bool setWalls(const std::vector<state::WallInches>& walls) {
+        std::vector<state::Wall> si;
+        si.reserve(walls.size());
+        for (const auto& wall : walls) si.push_back(wall.toSI());
+        return setWallsSI(si);
+    }
+    /// @param sensor Distance sensor to register. The device must outlive the chassis.
+    /// @param mount Forward and left offsets in inches and counterclockwise beam yaw in degrees.
+    bool addDistanceSensor(pros::Distance& sensor, state::SensorMountInchesDegrees mount) {
+        return addDistanceSensorSI(sensor, mount.toSI());
+    }
+    /// @param walls Field wall segment endpoints in meters.
     bool setWallsSI(const std::vector<state::Wall>& walls);
-    bool addDistanceSensor(pros::Distance& sensor, state::SensorMountInchesDegrees mount);
+    /// @param sensor Distance sensor to register. The device must outlive the chassis.
+    /// @param mount Forward and left offsets in meters and counterclockwise beam yaw in radians.
     bool addDistanceSensorSI(pros::Distance& sensor, state::SensorMount mount);
+    // Stop motion and reset one field coordinate from a registered sensor.
+    // Use the heading and sensor mount to select the wall on the requested axis.
+    /// @param port Smart port of the registered distance sensor to read.
+    /// @param axis Field coordinate to reset (x or y).
+    /// @param clearRay Set true when the sensor has an unobstructed return from the field wall.
+    bool resetFromDistance(std::uint8_t port, state::wall_reset::Axis axis, bool clearRay = false);
+    // Use this overload when the return must come from a specific wall.
+    /// @param port Smart port of the registered distance sensor to read.
+    /// @param wall Field wall that the sensor beam intersects.
+    /// @param clearRay Set true to confirm an unobstructed beam to the selected wall. False rejects the reset.
     bool resetFromDistance(std::uint8_t port, state::wall_reset::Wall wall, bool clearRay = false);
-
-    // Joystick input is in [-127, 127]. In arcade mode, bias=0 prioritizes
-    // throttle under saturation and bias=1 prioritizes steering.
-    void tank(int left, int right, bool disableDriveCurve = false);
-    void arcade(int throttle, int turn, bool disableDriveCurve = false, double desaturateBias = 0.5);
-    void curvature(int throttle, int turn, bool disableDriveCurve = false);
-    void stopDriver();
-    bool setBrakeMode(pros::motor_brake_mode_e_t mode);
-    bool driveVelocity(double leftIps, double rightIps, double dtSeconds);
-
-    // Pose motions require a fresh localization estimate. By default they
-    // queue and return Running. Set async=false to wait for the ticket's result.
-    motion::FollowResult moveToPoint(double x, double y, int timeout,
-                                    MoveToPointParams params = {}, bool async = true);
-    motion::FollowResult moveToPose(double x, double y, double theta, int timeout,
-                                   MoveToPoseParams params = {}, bool async = true);
-    motion::FollowResult turnToHeading(double theta, int timeout, TurnParams params = {}, bool async = true);
-    motion::FollowResult turnToPoint(double x, double y, int timeout, TurnToPointParams params = {}, bool async = true);
-    motion::FollowResult swingToHeading(double theta, DriveSide side, int timeout,
-                                       TurnParams params = {}, bool async = true);
-    motion::FollowResult swingToPoint(double x, double y, DriveSide side, int timeout,
-                                     TurnToPointParams params = {}, bool async = true);
-    // Pure pursuit over an owned polyline. Coordinates and lookahead use inches.
-    motion::FollowResult follow(std::vector<PathPoint> path, double lookahead, int timeout,
-                                bool forwards = true, bool async = true, double maxSpeed = 127);
 
     // Trajectories block by default. With async=true, return Running immediately;
     // waitUntilDone() waits for completion, then trajectoryResult() reads the outcome.
     // Controller tuning is independent of the path and shared execution options.
-    // Either controller accepts offline or runtime-generated trajectories.
-    // Pass a GuanPlanner trajectory() directly, or generate a Squiggles spline from
-    // the current pose through the supplied waypoints (in order) to x, y, theta.
-    // Coordinates are inches and all coordinate-call headings are clockwise from +y.
-    /// @param trajectory Timed field poses and velocities, such as GuanPlanner's trajectory() export. Headings are degrees CCW from +x.
-    /// @param config RAMSETE gain b in inverse square inches and dimensionless damping ratio zeta.
-    /// @param options Control period, timeout, speed scale, endpoint tolerances and optional cancellation callback.
-    /// @param async True to return Running once accepted. False to wait for the final FollowResult.
-    motion::FollowResult followRamsete(const motion::Trajectory& trajectory,
-        motion::RamseteConfig config = {}, TrajectoryFollowOptions options = {}, bool async = false);
-    /// @param x Target field x coordinate in inches.
-    /// @param y Target field y coordinate in inches.
-    /// @param theta Target heading in degrees clockwise from field +y.
-    /// @param config RAMSETE gain b in inverse square inches and dimensionless damping ratio zeta.
-    /// @param options Control period, timeout, speed scale, endpoint tolerances and optional cancellation callback.
-    /// @param async True to return Running once accepted. False to wait for the final FollowResult.
-    /// @param waypoints Intermediate field poses in travel order, excluding start and goal. Use inches and degrees clockwise from +y.
-    motion::FollowResult followRamsete(double x, double y, double theta,
-        motion::RamseteConfig config = {}, TrajectoryFollowOptions options = {}, bool async = false,
-        std::vector<Pose> waypoints = {});
     /// @param trajectory Timed field poses and velocities, such as GuanPlanner's trajectory() export. Headings are degrees CCW from +x.
     /// @param config LTV-LQR state tolerances (in, in, deg) and input tolerances (in/s, deg/s).
     /// @param options Control period, timeout, speed scale, endpoint tolerances and optional cancellation callback.
     /// @param async True to return Running once accepted. False to wait for the final FollowResult.
     motion::FollowResult followLtvLqr(const motion::Trajectory& trajectory,
         motion::LtvConfig config = {}, TrajectoryFollowOptions options = {}, bool async = false);
-    /// @param x Target field x coordinate in inches.
-    /// @param y Target field y coordinate in inches.
-    /// @param theta Target heading in degrees clockwise from field +y.
-    /// @param config LTV-LQR state tolerances (in, in, deg) and input tolerances (in/s, deg/s).
-    /// @param options Control period, timeout, speed scale, endpoint tolerances and optional cancellation callback.
-    /// @param async True to return Running once accepted. False to wait for the final FollowResult.
-    /// @param waypoints Intermediate field poses in travel order, excluding start and goal. Use inches and degrees clockwise from +y.
-    motion::FollowResult followLtvLqr(double x, double y, double theta,
-        motion::LtvConfig config = {}, TrajectoryFollowOptions options = {}, bool async = false,
-        std::vector<Pose> waypoints = {});
-    /// @param trajectory Timed field poses and velocities, such as GuanPlanner's trajectory() export. Headings are degrees CCW from +x.
-    /// @param config RAMSETE gain b in inverse square inches and dimensionless damping ratio zeta.
-    /// @param options Control period, timeout, speed scale, endpoint tolerances and optional cancellation callback.
-    /// @param async True to return Running once accepted. False to wait for the final FollowResult.
-    motion::FollowResult ramsete(const motion::Trajectory& trajectory,
-                                 motion::RamseteConfig config = {},
-                                 TrajectoryFollowOptions options = {}, bool async = false);
+    // Generate a rest-to-rest cubic Bézier on the robot and follow it with LTV-LQR.
+    // The robot starts at the first field point, aligned with its endpoint tangent.
+    motion::FollowResult followBezier(const motion::CubicBezierPath& path,
+        motion::LtvConfig config = {}, TrajectoryFollowOptions options = {}, bool async = false);
     /// @param trajectory Timed field poses and velocities, such as GuanPlanner's trajectory() export. Headings are degrees CCW from +x.
     /// @param config LTV-LQR state tolerances (in, in, deg) and input tolerances (in/s, deg/s).
     /// @param options Control period, timeout, speed scale, endpoint tolerances and optional cancellation callback.
@@ -206,98 +212,195 @@ public:
     motion::DriveLimits driveLimitsSI() const { return motors_.limitsSI(); }
     Owner owner();
 
-    void waitUntil(double distance);
-    bool waitUntilWithin(Pose target, double distance);
+    // Follow the start-to-target line with odometry PID and optional profiled feedforward.
+    // maxSpeed caps voltage and any profile speed. minSpeed floors drive output after alignment.
+    // A positive earlyExitRange ends the move inside that radius in inches.
+    /// @param x Target field x coordinate in inches.
+    /// @param y Target field y coordinate in inches.
+    /// @param timeout Maximum motion duration in milliseconds, measured from execution.
+    /// @param params Travel direction, speed limits and early-exit distance.
+    /// @param async True to return after queuing. False to wait for this motion to finish.
+    void moveToPoint(float x, float y, int timeout, lemlib::MoveToPointParams params = {},
+                     bool async = true);
+    /// @param x Target field x coordinate in inches.
+    /// @param y Target field y coordinate in inches.
+    /// @param theta Target heading in degrees clockwise from field +y.
+    /// @param timeout Maximum motion duration in milliseconds, measured from execution.
+    /// @param params Travel direction, approach curvature, speed limits and early-exit distance.
+    /// @param async True to return after queuing. False to wait for this motion to finish.
+    void moveToPose(float x, float y, float theta, int timeout,
+                    lemlib::MoveToPoseParams params = {}, bool async = true);
+    /// @param x Target field x coordinate in inches.
+    /// @param y Target field y coordinate in inches.
+    /// @param timeout Maximum motion duration in milliseconds, measured from execution.
+    /// @param params Front/rear facing, turn direction, speed limits and early-exit angle.
+    /// @param async True to return after queuing. False to wait for this motion to finish.
+    void turnToPoint(float x, float y, int timeout, lemlib::TurnToPointParams params = {},
+                     bool async = true);
+    /// @param theta Target heading in degrees clockwise from field +y.
+    /// @param timeout Maximum motion duration in milliseconds, measured from execution.
+    /// @param params Turn direction, speed limits and early-exit angle.
+    /// @param async True to return after queuing. False to wait for this motion to finish.
+    void turnToHeading(float theta, int timeout, lemlib::TurnToHeadingParams params = {},
+                       bool async = true);
+    /// @param x Target field x coordinate in inches.
+    /// @param y Target field y coordinate in inches.
+    /// @param side Drivetrain side to lock while the opposite side pivots.
+    /// @param timeout Maximum motion duration in milliseconds, measured from execution.
+    /// @param params Front/rear facing, turn direction, speed limits and early-exit angle.
+    /// @param async True to return after queuing. False to wait for this motion to finish.
+    void swingToPoint(float x, float y, lemlib::DriveSide side, int timeout,
+                      lemlib::SwingToPointParams params = {}, bool async = true);
+    /// @param theta Target heading in degrees clockwise from field +y.
+    /// @param side Drivetrain side to lock while the opposite side pivots.
+    /// @param timeout Maximum motion duration in milliseconds, measured from execution.
+    /// @param params Turn direction, speed limits and early-exit angle.
+    /// @param async True to return after queuing. False to wait for this motion to finish.
+    void swingToHeading(float theta, lemlib::DriveSide side, int timeout,
+                        lemlib::SwingToHeadingParams params = {}, bool async = true);
+    /// @param path Embedded LemLib path asset to follow.
+    /// @param lookahead Pure pursuit lookahead distance in inches.
+    /// @param timeout Maximum motion duration in milliseconds, measured from execution.
+    /// @param forwards True to drive the path forward. False to drive it in reverse.
+    /// @param async True to return after queuing. False to wait for this motion to finish.
+    void follow(const asset& path, float lookahead, int timeout, bool forwards = true,
+                bool async = true);
+    // Driver commands take ownership from any active motion.
+    // Direct wheel targets in in/s. Call periodically with the actual interval;
+    // takes wheel-velocity ownership and uses MotorDrive's feedforward/limits.
+    // Send (0,0) or cancelAllMotions() to stop. False means output/input failure.
+    /// @param leftIps Signed left wheel speed in inches per second.
+    /// @param rightIps Signed right wheel speed in inches per second.
+    /// @param dtSeconds Elapsed seconds since the previous wheel command, used to limit acceleration.
+    bool driveVelocity(double leftIps, double rightIps, double dtSeconds);
+    /// @param left Left joystick command from -127 to 127.
+    /// @param right Right joystick command from -127 to 127.
+    /// @param disableDriveCurve True to use linear joystick input and bypass the configured drive curve.
+    void tank(int left, int right, bool disableDriveCurve = false);
+    /// @param throttle Forward/backward joystick command from -127 to 127.
+    /// @param turn Steering joystick command from -127 to 127.
+    /// @param disableDriveCurve True to use linear joystick input and bypass the configured drive curve.
+    /// @param desaturateBias Priority when wheel commands saturate, from 0 for translation to 1 for rotation.
+    void arcade(int throttle, int turn, bool disableDriveCurve = false, float desaturateBias = 0.5);
+    /// @param throttle Forward/backward joystick command from -127 to 127.
+    /// @param turn Steering joystick command from -127 to 127.
+    /// @param disableDriveCurve True to use linear joystick input and bypass the configured drive curve.
+    void curvature(int throttle, int turn, bool disableDriveCurve = false);
+    // Send neutral output only while the joystick owns the drivetrain.
+    void stopDriver();
+    /// @param mode PROS motor brake mode (coast, brake or hold).
+    void setBrakeMode(pros::motor_brake_mode_e_t mode);
+    // Motion completion and cancellation through the shared drivetrain owner.
+    // LemLib progress threshold is inches. waitUntilDone() also waits for the
+    // shared trajectory worker; neither call submits additional movement.
+    /// @param distance Progress threshold in inches for moves or degrees for turns.
+    void waitUntil(float distance);
     void waitUntilDone();
+    // Return true once getPose() is inside the radius, including an already-reached target.
+    // Return false for invalid inputs or pose, an idle drivetrain outside the radius, or a timeout.
+    /// @param x Target field x coordinate in inches.
+    /// @param y Target field y coordinate in inches.
+    /// @param distance Nonnegative acceptance radius around target in inches.
+    /// @param timeoutMs Optional additional time limit for this wait. Zero waits until the drivetrain is idle.
+    bool waitUntilWithin(float x, float y, float distance, std::uint32_t timeoutMs = 0);
     bool isInMotion();
-    void cancelMotion();       // Cancels the active motion; queued work is retained.
-    void cancelAllMotions();   // Cancels the active motion and clears the queue.
+    // For LemLib, cancelMotion targets current work while retaining queued work.
+    // Other owners use a full stop; cancelAllMotions always clears the queue.
+    void cancelMotion();
+    void cancelAllMotions();
 
-private:
-    using Motion = std::function<motion::FollowResult(std::uint32_t)>;
+  private:
     struct MotionTicket {
-        Motion run;
-        Owner owner;
-        motion::FollowResult result;
-        double progressIn = 0;
         std::atomic<bool> done{false};
-    };
-
-    struct DistancePacket {
-        std::uint32_t sdkStamp;
-        std::uint32_t firstSeenMs;
-        bool pending;
+        std::function<void()> motion;
+        bool profiled = false;
     };
     struct DistanceBinding {
         pros::Distance* sensor;
         state::SensorMount mount;
-        std::uint32_t lastReadMs = 0;
-        std::optional<DistancePacket> packet;
-        std::uint32_t lastPacketCheckMs = 0;
     };
 
+    // Hardware and configuration. Ownership transfers and native motor writes
+    // use controlMutex_; the LemLib worker runs its blocking calls outside it.
+    lemlib::Chassis lemLib_;
     motion::MotorDrive motors_;
-    GuanTrainConfig config_;
-    std::optional<state::ProsOdometryConfig> odometryConfig_;
-    state::Ekf ekf_;
-    state::DistanceResetConfig distanceReset_;
-    state::DistanceFusionConfig distanceFusion_;
+    GuanTrainConfigSI config_;
+    const motion::VoltagePidGains lateralPid_, angularPid_;
 
-    // Acquire controlMutex_ before localizationMutex_ when both are needed.
+    // Localization state is guarded by localizationMutex_. When both locks are
+    // needed, acquire controlMutex_ first, then localizationMutex_.
     pros::Mutex localizationMutex_;
-    std::optional<state::ProsOdometry> odometry_;
     std::vector<DistanceBinding> distances_;
     std::vector<state::Wall> walls_;
-    motion::Pose startPose_{0, 0, math::pi / 2};
-    state::Vector controlOffset_{};
-    std::uint32_t correctionMs_ = 0;
-    bool localizationInitialized_ = false;
-    bool localizationReady_ = false;
+    std::atomic<bool> localizationReady_{false};
 
+    // Motion ownership and queue are guarded by controlMutex_. A generation
+    // change invalidates outstanding trajectory output and cleanup.
     pros::Mutex controlMutex_;
     std::deque<std::shared_ptr<MotionTicket>> queue_;
-    std::shared_ptr<MotionTicket> active_;
+    std::function<void()> pendingTrajectory_;
     motion::FollowResult trajectoryResult_;
     Owner owner_ = Owner::Idle;
     std::uint32_t generation_ = 0;
-    std::unique_ptr<pros::Task> localizationTask_;
+    std::atomic<bool> workerActive_{false};
+    std::atomic<bool> profiledActive_{false};
+    std::atomic<bool> profiledCancel_{false};
+    std::atomic<float> profiledProgress_{0};
+    std::atomic<bool> advancedActive_{false};
+    std::atomic<bool> trajectoryWorkerActive_{false};
+
+    // Started by calibrate() and joined during destruction.
     std::unique_ptr<pros::Task> motionTask_;
     std::atomic<bool> shutdown_{false};
 
-    void stopLocked(bool clearQueue = true);
+    // Motion arbitration. stopLocked() requires controlMutex_.
+    void stopLocked();
+    /// @param motion Blocking motion to execute on the chassis worker.
+    /// @param async True to return after queuing. False to wait for this motion to finish.
+    /// @param profiled True when the motion worker supplies progress from its pose controller.
+    void submit(std::function<void()> motion, bool async, bool profiled = false);
+    /// @param x Target field x coordinate in inches.
+    /// @param y Target field y coordinate in inches.
+    /// @param timeout Maximum motion duration in milliseconds, measured from execution.
+    /// @param params Travel direction, speed limits and early-exit distance.
+    void runPointMove(float x, float y, int timeout, lemlib::MoveToPointParams params);
+    struct TurnRequest {
+        double headingDegrees = 0;
+        std::optional<lemlib::Pose> targetPoint;
+        std::optional<lemlib::DriveSide> lockedSide;
+        bool forwards = true;
+        lemlib::AngularDirection direction = lemlib::AngularDirection::AUTO;
+        double maxSpeed = 127, minSpeed = 0, earlyExitRange = 0;
+    };
+    void runTurn(const TurnRequest& request, int timeout);
     void motionLoop();
-    motion::FollowResult submit(Motion motion, Owner owner, bool async);
-    bool ownsMotion(std::uint32_t token);
-    motion::FollowStatus writeMotionVoltage(std::uint32_t token, double left, double right, double progress);
-    void driveJoystick(double left, double right);
-    motion::FollowResult runPointMove(double x, double y, int timeout, MoveToPointParams params, std::uint32_t token);
-
-    // The step returns wheel speeds in m/s, or nullopt when it has settled.
-    using PoseStep = std::function<std::optional<motion::WheelVelocity>(
-        const state::Estimate&, std::uint32_t, motion::FollowResult&)>;
-    motion::FollowResult runPoseControl(int timeout, std::uint32_t token, const PoseStep& step);
-    motion::FollowResult submitTurn(std::function<double(const motion::Pose&)> target,
-                                   std::optional<DriveSide> pivot, int timeout, TurnParams params, bool async);
-    motion::FollowResult runPositionMove(Pose target, std::optional<double> lead, int timeout,
-                                        MoveToPointParams params, std::uint32_t token);
-
+    /// @param command Driver command to apply after acquiring drivetrain ownership.
+    void driver(const std::function<void()>& command);
+    std::uint32_t beginTrajectory();
+    /// @param trajectory Timed samples or a cubic Bézier.
+    /// @param controller Feedback controller for this motion.
+    /// @param options Control period, timeout, speed scale, endpoint tolerances and optional cancellation callback.
+    /// @param async True to return Running once accepted. False to wait for the final FollowResult.
     template <class Path>
     motion::FollowResult executeTrajectory(const Path& trajectory,
-        std::shared_ptr<motion::TrajectoryController> controller,
+        std::shared_ptr<motion::LtvController> controller,
         TrajectoryFollowOptions options, bool async);
-    motion::FollowResult runTrajectory(const std::vector<Pose>& targets,
-        std::shared_ptr<motion::TrajectoryController> controller,
+    motion::FollowResult runTrajectory(const motion::CubicBezierPath& path,
+        std::shared_ptr<motion::LtvController> controller,
         TrajectoryFollowOptions options, std::uint32_t token);
+    /// @param trajectory Timed field poses and velocities, such as GuanPlanner's trajectory() export. Headings are degrees CCW from +x.
+    /// @param controller Feedback controller for this motion.
+    /// @param options Control period, timeout, speed scale, endpoint tolerances and optional cancellation callback.
+    /// @param token Generation assigned when this motion acquired the drivetrain.
     motion::FollowResult runTrajectory(const motion::Trajectory& trajectory,
-        std::shared_ptr<motion::TrajectoryController> controller,
+        std::shared_ptr<motion::LtvController> controller,
         TrajectoryFollowOptions options, std::uint32_t token);
+    /// @param token Generation assigned when this motion acquired the drivetrain.
+    /// @param result Follower status, tracking errors and update counts to publish on completion.
+    motion::FollowResult finishTrajectory(std::uint32_t token, motion::FollowResult result);
 
-    void localizationLoop();
-    void fuseDistancesLocked(std::uint32_t now);
-    bool resetEstimateLocked(motion::Pose pose, const state::Covariance* covariance = nullptr);
-    bool estimateReadyLocked() const;
-    std::optional<state::Estimate> controlEstimateSI();
-    state::Vector controlMean(const state::Estimate& estimate) const;
+    bool resetFromDistance(std::uint8_t port, state::wall_reset::Axis axis,
+                           std::optional<state::wall_reset::Wall> wall, bool clearRay);
 };
 
 } // namespace guantrain

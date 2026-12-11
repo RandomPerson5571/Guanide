@@ -8,6 +8,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <optional>
 
 namespace guantrain::motion {
 
@@ -16,6 +17,7 @@ struct Pose { double x = 0; double y = 0; double theta = 0; };
 struct Velocity { double v = 0; double omega = 0; };
 struct WheelVelocity { double left = 0; double right = 0; }; // m/s
 struct WheelAcceleration { double left = 0; double right = 0; }; // m/s²
+struct WheelAccelerationInches { double left = 0; double right = 0; }; // in/s²
 // Explicit robot-facing values; controller/localization cores still use SI Pose/Velocity.
 struct PoseInchesDegrees { double xIn = 0, yIn = 0, headingDeg = 0; }; // CCW from +x
 struct VelocityInchesDegrees { double linearIps = 0, angularDegps = 0; };
@@ -37,6 +39,7 @@ struct TrajectorySample {
     Pose pose;
     Velocity velocity;
     LqrGain gain{}; // Legacy storage only; ignored by the speed-scheduled controller.
+    std::optional<WheelAccelerationInches> wheelAcceleration{};
 };
 
 using LqrSample = TrajectorySample; // Compatibility with existing generated headers.
@@ -100,12 +103,16 @@ struct FollowOptions {
     double timeout_s = 15;
     double position_tolerance_in = 0.03 / 0.0254;
     double heading_tolerance_deg = 0.05 * 180 / 3.141592653589793;
+    double early_exit_range_in = 0;
+    double settle_s = 0;
+    double endpoint_correction_s = 0;
+    std::function<bool()> exit_when;
 };
 
-// Completed means endpoint tolerances were satisfied. EndError means time
-// reached the path end but pose did not satisfy them. Running is an async result.
+// Completed means endpoint tolerances were satisfied. EarlyExit is an intentional
+// stop by radius or predicate. EndError means the endpoint requirements were not met.
 enum class FollowStatus {
-    Completed, EndError, TimedOut, Cancelled, InvalidInput, InvalidPose, OutputFailed, Running
+    Completed, EndError, TimedOut, Cancelled, InvalidInput, InvalidPose, OutputFailed, Running, EarlyExit
 };
 
 // Outcome and diagnostics from one follow attempt. Error values use robot-facing
@@ -114,9 +121,14 @@ struct FollowResult {
     FollowStatus status = FollowStatus::InvalidInput;
     double elapsed_s = 0;
     std::uint32_t lqr_updates = 0;
-    std::uint32_t ramsete_updates = 0;
     double position_error_in = 0;
     double heading_error_deg = 0;
+    double peak_position_error_in = 0; // Largest distance from the timed reference.
+    double peak_cross_track_error_in = 0;
+    double left_wheel_error_rms_ips = 0, right_wheel_error_rms_ips = 0;
+    double final_x_error_in = 0, final_y_error_in = 0;
+    std::uint32_t wheel_output_samples = 0, voltage_limited_samples = 0;
+    std::size_t events_fired = 0, events_pending = 0;
 };
 
 // Optional nonblocking predicate polled during following; true requests a stop.

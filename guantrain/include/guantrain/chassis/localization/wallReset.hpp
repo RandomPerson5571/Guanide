@@ -11,7 +11,7 @@ namespace guantrain::state::wall_reset {
 // theta is radians, zero along +x, positive counterclockwise.
 // All lengths must use the same unit (meters for the existing localization).
 // Convert PROS distance readings from mm and reject hardware error/no-hit values
-// before calling. Clockwise-from-north headings convert as theta = pi/2 - degrees*pi/180.
+// before calling. LemLib headings convert as theta = pi/2 - degrees*pi/180.
 enum class Side { front, left, back, right };
 enum class Wall { east, north, west, south };
 enum class Axis { x, y };
@@ -35,7 +35,7 @@ struct CoordinateEstimate {
    double coordinate;
 };
 
-// Pure geometry: no sensor reads, chassis changes, EKF changes, or background task.
+// Computes a coordinate from the supplied pose and wall range.
 // The wall is supplied per reading; it is never fixed by the sensor side.
 // clearRay asserts that the return is from that finite wall segment, with no
 // intervening obstacle. This cannot be established from range alone. The caller

@@ -6,7 +6,9 @@
 #include "guantrain/chassis/controllers/feedforward.hpp"
 #include "pros/motor_group.hpp"
 #include "pros/motors.hpp"
-#include <vector>
+#include <array>
+#include <limits>
+#include <optional>
 
 namespace guantrain::motion {
 
@@ -17,8 +19,8 @@ struct MotorDriveConfigSI {
     double trackWidthM = 0.3302;
     double motorRpm = 600;
     double wheelTurnsPerMotorTurn = 0.6; // blue cartridge -> 360 wheel RPM
-    double maxWheelSpeedMps = 1.25; // measured safe speed; tune on hardware
-    double maxWheelAccelerationMps2 = 3;
+    double maxWheelSpeedMps = std::numeric_limits<double>::infinity();
+    double maxWheelAccelerationMps2 = std::numeric_limits<double>::infinity();
     bool useFeedforward = false;
     WheelFeedforwardSI leftFeedforward, rightFeedforward;
 };
@@ -29,8 +31,9 @@ struct MotorDriveConfig {
     double trackWidthIn = 13;
     double motorRpm = 600;
     double wheelTurnsPerMotorTurn = 0.6;
-    double maxWheelSpeedIps = 1.25 / guantrain::math::metersPerInch;
-    double maxWheelAccelerationIps2 = 3 / guantrain::math::metersPerInch;
+    // Finite values add software limits to the motor's geared speed and voltage limits.
+    double maxWheelSpeedIps = std::numeric_limits<double>::infinity();
+    double maxWheelAccelerationIps2 = std::numeric_limits<double>::infinity();
     bool useFeedforward = false;
     WheelFeedforward leftFeedforward, rightFeedforward;
     MotorDriveConfigSI toSI() const {
@@ -49,15 +52,28 @@ struct MotorDriveConfig {
 };
 struct WheelVelocityInches { double left = 0, right = 0; }; // in/s
 
-// Native V5 motors. Wheel m/s is converted to cartridge motor RPM.
+enum class WheelOutputMode { Configured, FeedforwardVoltage, V5Velocity, FeedforwardPlusP };
+struct WheelFeedback {
+    double leftKp = 0, rightKp = 0; // V per in/s
+    double maxCorrectionVolts = 2.4;
+};
+bool validWheelFeedback(const WheelFeedback& feedback);
+
+struct WheelOutputSample {
+    WheelVelocity target{}, measured{};
+    double leftVolts = 0, rightVolts = 0;
+    bool voltageLimited = false;
+};
+
+// Four native V5 motors. Wheel m/s is converted to cartridge motor RPM;
 // With feedforward enabled, limited targets and their acceleration drive voltage
 // through the side-specific model. Otherwise use the built-in motor velocity PID.
 class MotorDrive {
 public:
     static constexpr double maxVoltage = 12.0;
-    static constexpr double trajectoryFeedforwardVoltage = 0.8 * maxVoltage;
+    static constexpr double trajectoryFeedforwardVoltage = maxVoltage;
 
-    // Requires at least one distinct valid motor port per side. Invalid geometry,
+    // Requires two distinct valid motor ports per side. Invalid geometry,
     // duplicate ports or unsupported cartridge RPM throws invalid_argument.
     MotorDrive(pros::MotorGroup& left, pros::MotorGroup& right, MotorDriveConfigSI config);
     MotorDrive(pros::MotorGroup& left, pros::MotorGroup& right, MotorDriveConfig config)
@@ -78,23 +94,36 @@ public:
     bool writeVelocitySI(WheelVelocity targets, double dtSeconds);
     // Trajectory acceleration is supplied by the reference, in m/s².
     bool writeTrajectorySI(WheelVelocity targets, WheelVelocity reference,
-                           WheelAcceleration referenceAcceleration, double dtSeconds);
+                           WheelAcceleration referenceAcceleration, double dtSeconds,
+                           WheelOutputMode mode = WheelOutputMode::Configured,
+                           WheelFeedback feedback = {}, WheelOutputSample* output = nullptr);
     // Explicit volts for profiled reference feedforward plus voltage feedback.
     // Does not re-differentiate feedback or apply the wheel-velocity slew limiter.
     bool writeVoltage(double leftVolts, double rightVolts);
+    // Hold one side during voltage commands until stop() restores its brake modes.
+    bool holdSwingSide(bool left);
     bool setBrakeMode(pros::motor_brake_mode_e_t mode);
-    // Applies the configured brake mode and resets slewing.
+    // Applies the configured brake mode without releasing the held swing side.
+    bool brake();
+    // Brakes and releases the held swing side.
     // Returns false if any motor rejects its command.
     bool stop();
     // Clears remembered targets only; this does not send a motor command.
     void reset();
-    // Reports the configured acceleration cap and the tighter of configured and geared speed.
+    // Reports geared speed and any tighter configured limits.
     DriveLimits limitsSI() const;
     WheelVelocity previousTargetsSI() const { return previous_; }
     const MotorDriveConfigSI& configSI() const { return config_; }
 private:
-    std::vector<pros::Motor> motors_;
-    std::size_t leftCount_;
+    struct SwingHold {
+        std::size_t side;
+        std::array<pros::motor_brake_mode_e_t, 2> originalModes;
+    };
+    bool readWheelSpeeds(WheelVelocity& measured);
+    bool applyVoltage(double leftVolts, double rightVolts);
+    bool applyVelocity(WheelVelocity targets, double dtSeconds, WheelOutputSample* output);
+    std::array<pros::Motor, 4> motors_;
+    std::optional<SwingHold> swingHold_;
     MotorDriveConfigSI config_;
     WheelVelocity previous_{};
     double speedPerRpm_;

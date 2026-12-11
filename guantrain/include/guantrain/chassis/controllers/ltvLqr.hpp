@@ -1,7 +1,7 @@
 #pragma once
 
 // Numerical LTV-LQR controller and sampled-path helpers; motor ownership stays in GuanTrain.
-#include "guantrain/chassis/controllers/trajectoryController.hpp"
+#include "guantrain/chassis/trajectory.hpp"
 #include <vector>
 
 namespace guantrain::detail {
@@ -24,7 +24,7 @@ class LtvUnicycleController {
     LtvUnicycleController(double dt, motion::LtvConfig config = {}, double maxSpeed = 3);
     bool valid() const { return !gains_.empty(); }
     // Interpolates the precomputed table using signed reference velocity (m/s).
-    // Reverse motion reflects the lateral gain; invalid input yields NaN gains.
+    // Interpolates signed speeds, including across the zero-speed model.
     motion::LqrGain gain(double velocity) const;
     // measured is SI; reference is a stored inches/degrees trajectory sample.
     // Returns feedforward plus feedback in m/s and rad/s, without motor writes.
@@ -32,22 +32,22 @@ class LtvUnicycleController {
                                const motion::LqrSample &reference) const;
 
   private:
-    double step_ = 0;
-    std::vector<motion::LqrGain> gains_;
+    double minimumSpeed_ = 0;
+    double forwardGain_ = 0;
+    std::vector<std::array<double, 2>> gains_; // lateral and heading gains for yaw
 };
 } // namespace guantrain::detail
 
 namespace guantrain::motion {
-class LtvController final : public TrajectoryController {
+class LtvController final {
 public:
     LtvController(double periodSeconds, LtvConfig config = {}, double maxSpeedIps = 3 / guantrain::math::metersPerInch)
         : controller_(periodSeconds, config, guantrain::math::inchesToMeters(maxSpeedIps)) {}
     VelocityInchesDegrees calculatePublic(PoseInchesDegrees measured, const TrajectorySample& reference) const {
         return velocityFromSI(calculate(poseToSI(measured), reference));
     }
-    Controller kind() const override { return Controller::LtvLqr; }
-    bool valid() const override { return controller_.valid(); }
-    Velocity calculate(Pose measured, const TrajectorySample& reference) const override {
+    bool valid() const { return controller_.valid(); }
+    Velocity calculate(Pose measured, const TrajectorySample& reference) const {
         return controller_.calculate(measured, reference);
     }
 private:

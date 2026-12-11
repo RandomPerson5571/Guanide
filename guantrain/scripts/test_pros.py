@@ -1,4 +1,4 @@
-"""Install the stable template by HTTP into a fresh kernel-only project and build it."""
+"""Install the stable template by HTTP into a fresh LemLib project and build it."""
 
 import argparse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -36,7 +36,8 @@ def main():
         assert manifest["user_files"] == []
         assert all(manifest[key] == entry[key] for key in ("name", "version", "target", "supported_kernels"))
         assert unquote(entry["metadata"]["location"].rsplit("/", 1)[1]) == filename
-        assert not any("lemlib" in name.lower() for name in bundle.namelist())
+        assert all(name.startswith(("include/guantrain/", "src/guantrain/", "share/guantrain/"))
+                   for name in manifest["system_files"])
 
     requested = set()
 
@@ -74,23 +75,25 @@ def main():
         registered = False
         try:
             run("c", "new-project", str(project), "v5", args.kernel_version, "--no-default-libs")
+            run("c", "apply", "LemLib@0.5.6", cwd=project)
             run("c", "add-depot", depot_name, f"{url}/stable.json")
             registered = True
             # A unique origin ensures a cached copy from a prior run can't
             # satisfy the query and hide a bad depot or download.
-            run("c", "apply", NAME, "--origin", depot_name, cwd=project)
+            run("c", "apply", f"{NAME}@{current}", "--origin", depot_name, cwd=project)
             assert requested == {"/stable.json", f"/{filename}"}
             installed = json.loads((project / "project.pros").read_text())["py/state"]["templates"]
-            assert set(installed) == {"kernel", NAME}, installed.keys()
+            assert set(installed) == {"kernel", "LemLib", NAME}, installed.keys()
+            assert installed["LemLib"]["version"] == "0.5.6"
             with ZipFile(archive) as bundle:
                 for name in manifest["system_files"]:
                     assert (project / name).read_bytes() == bundle.read(name), name
             shutil.copy2(ROOT / "tests/consumer.cpp", project / "src/main.cpp")
             # PROS's all target includes clean as a parallel prerequisite.
             # Use its regular incremental build target in this fresh project.
-            run("make", "--", "-j4", "quick", "USE_PACKAGE=0", cwd=project)
+            run("make", "--", "-j4", "quick", "CXX_STANDARD=gnu++20", "USE_PACKAGE=0", cwd=project)
             assert (project / "bin/monolith.bin").stat().st_size > 0
-            run("make", "--", "-j4", "quick", "USE_PACKAGE=1", cwd=project)
+            run("make", "--", "-j4", "quick", "CXX_STANDARD=gnu++20", "USE_PACKAGE=1", cwd=project)
             for filename in ("hot.package.bin", "cold.package.bin"):
                 assert (project / "bin" / filename).stat().st_size > 0
             # Verify that the competition hooks and their GuanTrain code
@@ -102,7 +105,7 @@ def main():
                 )
                 for hook in ("initialize", "autonomous", "opcontrol"):
                     assert re.search(rf"(?m)^[0-9a-f]+ T {hook}$", symbols), (filename, hook)
-                for method in ("arcade", "moveToPoint", "followRamsete", "followLtvLqr"):
+                for method in ("arcade", "moveToPoint", "turnToHeading", "followBezier", "followLtvLqr"):
                     assert f" T guantrain::GuanTrain::{method}(" in symbols, (filename, method)
         finally:
             try:

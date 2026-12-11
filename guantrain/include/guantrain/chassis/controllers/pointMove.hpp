@@ -1,6 +1,6 @@
 #pragma once
 
-#include "guantrain/chassis/controllers/pointProfile.hpp"
+#include "guantrain/chassis/controllers/motionProfile.hpp"
 #include <cstdint>
 
 namespace guantrain::motion {
@@ -11,7 +11,9 @@ struct PointMoveState {
     double previousHeading, previousProgress = 0, profileTime = 0;
     bool aligned = false;
     double measuredVelocity = 0;
-    std::uint32_t settledMs = 0;
+    EndpointSettle settling{};
+    double distanceIntegralVolts = 0, headingIntegralVolts = 0;
+    double measuredHeadingRate = 0;
 };
 
 struct PointMoveStep {
@@ -19,15 +21,18 @@ struct PointMoveStep {
     ProfileReference reference;
     double progress, remaining, headingError, leftCommand, rightCommand;
     bool complete;
+    double driveFeedforwardVolts = 0;
+    double distanceFeedbackVolts = 0;
 };
 
 struct PointMovePlan {
-    double startX, startY, x, y, length, ux, uy, bearing, cap;
+    double startX, startY, x, y, length, ux, uy, bearing, cap, trackWidthIn;
     bool forwards;
-    double minSpeed, earlyExitRange;
-    PointProfile profile;
+    double minDriveVolts, earlyExitRange;
+    std::optional<MotionProfile> profile;
     PointMoveConfig tuning;
     WheelFeedforward left, right;
+    VoltagePidGains lateralPid, angularPid;
 
     PointMoveStep step(PointMoveState state, PointObservation pose, std::uint32_t elapsedMs) const;
 };

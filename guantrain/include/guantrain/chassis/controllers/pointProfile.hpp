@@ -1,20 +1,23 @@
 #pragma once
 
 #include "guantrain/chassis/controllers/feedforward.hpp"
+#include "guantrain/chassis/controllers/approachBrake.hpp"
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <limits>
+#include <optional>
 
 namespace guantrain::motion {
-// Public units throughout: inches, degrees, seconds, volts. Independent of
-// joystick commands. Tune feedback on the robot.
+// Feedback gains after converting to volts and seconds. Error is in inches or degrees.
+struct VoltagePidGains {
+    double kP, kI, kD, windupRange;
+};
+
+// Public units throughout: inches, degrees, seconds, volts.
 struct PointMoveConfig {
-    double maxVelocityIps = 45;
-    double maxAccelerationIps2 = 60;
-    double distanceKp = 0.7; // V/in
-    double distanceKd = 0.15; // V/(in/s)
-    double headingKp = 0.10; // V/degree
-    double headingKd = 0; // V/(degree/s), derivative on measurement
+    double maxVelocityIps = std::numeric_limits<double>::infinity();
+    double maxAccelerationIps2 = std::numeric_limits<double>::infinity();
     double maxDistanceFeedbackVolts = 3;
     double maxHeadingVolts = 4;
     double staticFadeIps = 1;
@@ -22,7 +25,12 @@ struct PointMoveConfig {
     double accelerationRampSeconds = 0.15;
     double settleSpeedIps = 0.5;
     std::uint32_t settleTimeMs = 50;
-    double settleDistanceKp = 1.4; // V/in after the profile ends
+    double maxIntegralVolts = 0.6; // Per feedback loop
+    double feedbackVoltageReserveFraction = 0.2;
+    double maxBrakingIps2 = std::numeric_limits<double>::infinity(); // Zero selects the symmetric S-curve.
+    ApproachBrakeConfig approachBrake;
+    bool useMotionProfile = true;
+    double velocityFilterSeconds = 0.03;
 };
 
 struct ProfileReference { double position = 0, velocity = 0, acceleration = 0; };
@@ -102,5 +110,28 @@ inline double pointFeedforward(WheelFeedforward gains, double velocity,
     // Friction follows reference velocity only and smoothly vanishes at rest.
     return gains.kS * std::clamp(velocity / fadeIps, -1.0, 1.0) +
            gains.kV * velocity + gains.kA * acceleration;
+}
+
+inline double limitApproachVoltage(double command, WheelFeedforward gains, ApproachBrake brake,
+    double wheelInchesPerUnit, double staticFadeIps) {
+    const double velocity = brake.velocity * wheelInchesPerUnit;
+    const double limit = pointFeedforward(gains, velocity, brake.acceleration * wheelInchesPerUnit, staticFadeIps);
+    const double limited = velocity > 0 ? std::min(command, limit) : std::max(command, limit);
+    return command + brake.blend * (limited - command);
+}
+
+inline double endpointFrictionScale(double error, double tolerance, double speed, double fadeSpeed) {
+    const double position = std::clamp(2 * std::abs(error) / tolerance - 1, 0.0, 1.0);
+    const double velocity = std::max(0.0, 1 - std::abs(speed) / fadeSpeed);
+    return std::copysign(position * velocity, error);
+}
+
+inline double integrateErrorVoltage(double integral, double error, VoltagePidGains gains, double dt, double scale,
+                                    double limit, double command, double commandLimit) {
+    if (gains.windupRange > 0 && std::abs(error) > gains.windupRange) return 0;
+    const double change = gains.kI * error * dt * scale;
+    if ((command >= commandLimit && change > 0) || (command <= -commandLimit && change < 0))
+        return integral;
+    return std::clamp(integral + change, -limit, limit);
 }
 } // namespace guantrain::motion

@@ -1,9 +1,10 @@
 #pragma once
 
-// Adapters that produce owned trajectories from offline exports or waypoint generation.
+// Adapters that produce owned trajectories from offline exports or cubic Béziers.
 
 #include "guantrain/chassis/trajectory.hpp"
-#include "guantrain/detail/squiggles/squiggles.hpp"
+#include "guantrain/chassis/controllers/feedforward.hpp"
+#include <optional>
 #include <utility>
 
 namespace guantrain::motion {
@@ -27,34 +28,26 @@ private:
     Trajectory trajectory_;
 };
 
-// Explicit waypoint type avoids confusing stored inches/degrees with SI Pose.
-struct TrajectoryWaypoint { double x_in, y_in, heading_deg; }; // CCW from +x
-// Constraints follow the public inches/degrees/seconds convention. maxJerkIps3
-// is inches/s^3; the adapter converts these values for the SI Squiggles library.
-struct SquigglesOptions {
-    TrajectoryConstraints constraints;
-    double maxJerkIps3 = 6 / 0.0254;
-    bool reversed = false; // Waypoints describe robot heading, even in reverse.
-    bool fast = true;
+struct BezierVoltageLimits {
+    WheelFeedforward left, right;
+    double maxReferenceVolts = 9.0;
 };
 
-// Adapter for native Squiggles output (meters, radians, seconds).
-// Invalid output returns an empty trajectory; headings are unwrapped.
-Trajectory trajectoryFromSquiggles(const std::vector<squiggles::ProfilePoint>& points,
-                                  TrajectoryConstraints constraints);
-
-class SquigglesTrajectoryProvider final : public TrajectoryProvider {
+// Rest-to-rest, with signed wheel speeds and local voltage/acceleration limits.
+// An absent voltage model applies the kinematic limits alone.
+class BezierTrajectoryProvider final : public TrajectoryProvider {
 public:
-    // Copies/moves the waypoint description now; generation is deferred until
-    // generate(), so construction alone does not calculate a path.
-    SquigglesTrajectoryProvider(std::vector<TrajectoryWaypoint> waypoints,
-                                SquigglesOptions options = {})
-        : waypoints_(std::move(waypoints)), options_(options) {}
-    // Generation errors, degenerate waypoints, or invalid constraints return an
-    // empty trajectory, rejected by the common follower with InvalidInput.
+    BezierTrajectoryProvider(CubicBezierPath path, TrajectoryConstraints constraints,
+                             double maxWheelAccelerationIps2,
+                             std::optional<BezierVoltageLimits> voltage = std::nullopt)
+        : path_(path), constraints_(constraints), maxWheelAccelerationIps2_(maxWheelAccelerationIps2),
+          voltage_(voltage) {}
     Trajectory generate() const override;
 private:
-    std::vector<TrajectoryWaypoint> waypoints_;
-    SquigglesOptions options_;
+    CubicBezierPath path_;
+    TrajectoryConstraints constraints_;
+    double maxWheelAccelerationIps2_;
+    std::optional<BezierVoltageLimits> voltage_;
 };
+
 } // namespace guantrain::motion

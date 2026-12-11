@@ -2,6 +2,7 @@
 
 // Wall-map validation and adapters for explicit distance-based coordinate resets.
 // Geometry uses world meters and CCW radians; sensor offsets are body-frame meters.
+#include "guantrain/chassis/motion.hpp"
 #include "guantrain/util/validation.hpp"
 
 #include "guantrain/chassis/localization/wallReset.hpp"
@@ -24,20 +25,16 @@ struct SensorMount {
     double y = 0; // body left, m
     double yaw = 0; // CCW from body forward, rad
 };
-// Shared wall measurement settings. Stddev and margin are meters, relative
-// stddev and incidence cosine are dimensionless, and confidence is 0..63.
+// Wall measurement settings. Margin is in meters and confidence is 0..63.
 struct DistanceMeasurementConfig {
     int minConfidence = 20;
-    double distanceStd = 0.008;
-    double distanceRelativeStd = 0.02;
     double minIncidenceCos = 0.35;
     double wallEndpointMargin = 0.03;
 };
 
 inline bool validDistanceMeasurementConfig(const DistanceMeasurementConfig& config) {
-    const double positive[] = {config.distanceStd, config.minIncidenceCos, config.wallEndpointMargin};
+    const double positive[] = {config.minIncidenceCos, config.wallEndpointMargin};
     return guantrain::allPositiveFinite(positive) &&
-        std::isfinite(config.distanceRelativeStd) && config.distanceRelativeStd >= 0 &&
         config.minIncidenceCos < 1 &&
         config.minConfidence >= 0 && config.minConfidence <= 63;
 }
@@ -69,7 +66,6 @@ inline WallBounds wallBounds(const std::vector<Wall>& walls) {
 }
 
 // Explicit resets infer field dimensions only from four complete boundary walls.
-// Continuous ray fusion may still use arbitrary finite segment maps.
 inline bool rectangularWallMap(const std::vector<Wall>& walls) {
     if (std::count_if(walls.begin(), walls.end(), [](const Wall& w) { return !w.obstacle; }) != 4) return false;
     for (const auto& w : walls)
@@ -125,4 +121,13 @@ inline std::optional<wall_reset::CoordinateEstimate> distanceCoordinate(
     if (result) result->coordinate += result->axis == wall_reset::Axis::x ? minX : minY;
     return result;
 }
+
+std::optional<wall_reset::CoordinateEstimate> wallPositionFromRange(
+    const std::vector<Wall>& walls, SensorMount mount, motion::Pose pose,
+    double range, const DistanceMeasurementConfig& limits);
+
+std::optional<motion::Pose> distanceResetPose(
+    const std::vector<Wall>& walls, SensorMount mount, motion::Pose current,
+    double range, int confidence, const DistanceResetConfig& limits,
+    wall_reset::Axis axis, std::optional<wall_reset::Wall> requiredWall);
 } // namespace guantrain::state

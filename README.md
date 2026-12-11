@@ -38,7 +38,7 @@ build it separately.
   PROS CLI and V5 ARM toolchain to verify installation and linking in a
   fresh robot project.
 - To install, fetch the ZIP from `depot/` and apply the `GuanTrain` template
-  in a PROS project using C++20 or newer.
+  in a PROS project using C++20 or newer and LemLib 0.5.6.
   See the [GuanTrain guide](guantrain/README.md).
 
 ## VexCommands · Command scheduler
